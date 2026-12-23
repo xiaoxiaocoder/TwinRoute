@@ -34,6 +34,8 @@ TwinRoute 的做法：
 
 ## 安装
 
+> 懒得编译？到 [Releases](https://github.com/xiaoxiaocoder/TwinRoute/releases) 下载 `TwinRoute-x.y.z-macos.zip`（通用二进制，Intel / Apple Silicon 都能跑），解压后把「手机网络.app」拖进「应用程序」。仍然需要完成下面第 1、2 步的驱动与守护服务安装。
+
 ### 1. 安装 muta（用户态 RNDIS 驱动）
 
 ```bash

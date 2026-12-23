@@ -39,8 +39,20 @@ cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
 [ -f "$SRC/MenuBarIcon.png" ] && cp "$SRC/MenuBarIcon.png" "$APP/Contents/Resources/MenuBarIcon.png"
 [ -f "$SRC/MenuBarIcon@2x.png" ] && cp "$SRC/MenuBarIcon@2x.png" "$APP/Contents/Resources/MenuBarIcon@2x.png"
 
-swiftc -O -target x86_64-apple-macos12.0 "$SRC/NetSwitch.swift" \
-       -o "$APP/Contents/MacOS/NetSwitch" -framework Cocoa
+# 3) 编译：优先打通用二进制（Intel + Apple Silicon），失败则退回单架构
+BIN=/tmp/twinroute_build
+rm -rf "$BIN" && mkdir -p "$BIN"
+slices=""
+for arch in x86_64 arm64; do
+  if swiftc -O -target "$arch-apple-macos12.0" "$SRC/NetSwitch.swift" \
+            -o "$BIN/NetSwitch_$arch" -framework Cocoa 2>/dev/null; then
+    slices="$slices $BIN/NetSwitch_$arch"
+  else
+    echo "跳过 $arch 架构（当前 SDK 不支持）"
+  fi
+done
+[ -z "$slices" ] && { echo "编译失败：没有任何架构编译成功"; exit 1; }
+lipo -create $slices -output "$APP/Contents/MacOS/NetSwitch"
 codesign --force --sign - --identifier com.local.netswitch "$APP"
 echo "built: $APP"
 
