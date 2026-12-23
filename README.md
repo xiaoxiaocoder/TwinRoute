@@ -78,19 +78,22 @@ sudo ./scripts/install.sh
 | 本次连接 / 今日累计 | muta 通道的上下行字节数，跨天自动清零 |
 | **局域网 Wi‑Fi（已勾选 N 个）** | 子菜单列出系统记住的所有 Wi‑Fi，勾选/取消即维护白名单；还有「手动添加 SSID…」「打开白名单文件」 |
 | **清理久未连接的 Wi‑Fi…** | 手动触发：选年限（1/2/3/5 年）→ 扫描系统网络档案 → 确认后批量删除这些 Wi‑Fi 偏好记录 |
-| 开启手机 USB 共享网络 | 仅当手机已插上、共享未开启时出现，点一下等价于执行 `adb shell svc usb setFunctions rndis,adb` |
+| 开启手机 USB 共享网络 | 仅当手机已插上、共享未开启时出现。先试 `svc usb setFunctions`，被系统拒绝时自动打开手机「个人热点」页并点开关（需手机已解锁） |
 | 插入手机时提示开启 USB 共享 | 开关。关闭后插上手机不再弹窗，只显示状态 |
 | 菜单栏显示流量数字 | 开关。关掉后菜单栏只剩图标（更窄，配合 Hidden Bar 之类工具时有用） |
 | 打开分流日志 / muta 日志 | `/var/log/net-split.log`、`/var/log/muta.log` |
 
 ### 关于「插上手机自动询问开启共享」
 
-安卓手机拔掉 USB 后系统会把 `persist.sys.usb.config` 复位成 `adb`，所以再次插入只暴露 adb，不会自动恢复 RNDIS 共享。非 root 手机无法让 App 在手机端弹系统授权框，等价做法是在 Mac 端确认：
+安卓手机拔掉 USB 后系统会把 `persist.sys.usb.config` 复位成 `adb`，所以再次插入只暴露 adb，不会自动恢复 RNDIS 共享。非 root 手机无法让 App 在手机端弹系统授权框，等价做法是在 Mac 端确认后由 App 动手：
 
-1. App 每 3 秒通过 `adb devices` 看手机是否在、`adb shell svc usb getFunctions` 看共享是否开着；
-2. 手机在、共享关着 → 弹窗「检测到手机已通过 USB 连接，是否开启 USB 共享网络？」默认按钮为**开启**；
-3. 点「开启」执行 `svc usb setFunctions rndis,adb`（保留 adb，方便下次继续控制）；点「不用了」本次插入不再打扰；
-4. 每次拔插状态会写入 `~/Library/Logs/TwinRoute.log`，排障先看它。
+1. App 每 3 秒通过 `adb devices` 看手机在不在、`adb shell svc usb getFunctions` 看共享开没开（共享关闭时该命令返回空串，App 以“连续两次采样一致”判稳，避免 adb 抖动误弹）；
+2. 手机在、共享关着 → 弹窗「检测到手机已通过 USB 连接」，默认按钮为**开启**；
+3. 点「开启」后按顺序尝试两条路：
+   - 先 `adb shell svc usb setFunctions rndis,adb`（保留 adb）。Android 13+ / HyperOS 多数会拒绝，返回 `setCurrentFunctions opId:1`；
+   - 失败则走 **UI 自动化**：唤醒屏幕 → 检查锁屏 → 打开「设置 → 个人热点」→ `uiautomator dump` 解析出「USB网络共享」那一行右侧的开关坐标 → `input tap` 点击 → 复查 `getFunctions` 出现 `rndis` 即成功，并连按两次返回退出设置页。成功后会自动把公网出口切到手机 USB；
+4. 手机**锁屏或有密码锁**时无法自动点击（系统不允许 shell 跨锁屏操作界面），此时会提示「请先解锁手机」，弹窗留一个「重试」按钮，解锁后点一下即可；
+5. 点「不用了」本次插入不再打扰，拔掉重插会重新询问；每次状态变化写入 `~/Library/Logs/TwinRoute.log`（含 `enableTethering ... ok= msg=svc|ui`），排障先看它。
 
 前提：手机的**开发者选项 + USB 调试**已开启，且这台 Mac 已被授权（手机弹窗点过「允许」）。若想完全免确认，可看手机开发者选项里是否有「默认 USB 配置 → USB 网络共享」（部分 ROM 提供），设成它就不用每次确认。
 

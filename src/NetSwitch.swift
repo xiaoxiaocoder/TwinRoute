@@ -195,11 +195,116 @@ func readPhoneUSB() -> (serial: String, funcs: String) {
 }
 
 /// 打开 USB 共享（保留 adb，避免之后无法再控制手机）
+/// 直接改 USB 功能串（部分机型/系统版本允许，Android 13+ 多数会被拒绝）
+func setTetheringBySvc(_ adb: String, _ serial: String) -> Bool {
+    _ = sh("\(adb) -s \(serial) shell svc usb setFunctions rndis,adb 2>&1")
+    let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
+    return f.contains("rndis")
+}
+
+func phoneAwake(_ adb: String, _ serial: String) -> Bool {
+    sh("\(adb) -s \(serial) shell dumpsys power 2>&1 | grep -m1 'mWakefulness='").contains("Awake")
+}
+
+func phoneLocked(_ adb: String, _ serial: String) -> Bool {
+    let n = sh("\(adb) -s \(serial) shell dumpsys window 2>&1 | grep -c 'isKeyguardShowing=true'")
+    return (Int(n) ?? 0) > 0
+}
+
+func adbDumpUI(_ adb: String, _ serial: String) -> String {
+    _ = sh("\(adb) -s \(serial) shell uiautomator dump /sdcard/twinroute_ui.xml 2>&1")
+    return sh("\(adb) -s \(serial) shell cat /sdcard/twinroute_ui.xml 2>&1")
+}
+
+func attr(_ tag: String, _ name: String) -> String {
+    guard let r = try? NSRegularExpression(pattern: "\\b\(name)=\"([^\"]*)\"") else { return "" }
+    let ns = tag as NSString
+    guard let m = r.firstMatch(in: tag, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 else { return "" }
+    return ns.substring(with: m.range(at: 1))
+}
+
+struct UINode {
+    let text: String
+    let rid: String
+    let cls: String
+    let x1: Double, y1: Double, x2: Double, y2: Double
+    let checked: Bool
+    let clickable: Bool
+    var cy: Double { (y1 + y2) / 2 }
+}
+
+/// 解析 uiautomator dump，找「USB 共享网络」这一行的开关
+/// 返回 (点击点, 当前是否已勾选)
+func findTetherSwitch(_ xml: String) -> (CGPoint, Bool)? {
+    guard !xml.isEmpty, let re = try? NSRegularExpression(pattern: "<node[^>]*>") else { return nil }
+    let ns = xml as NSString
+    var nodes: [UINode] = []
+    for m in re.matches(in: xml, range: NSRange(location: 0, length: ns.length)) {
+        let tag = ns.substring(with: m.range)
+        let b = attr(tag, "bounds")
+        let nums = b.split(whereSeparator: { "[].,".contains($0) }).compactMap { Double($0) }
+        guard nums.count == 4 else { continue }
+        nodes.append(UINode(text: attr(tag, "text") + "|" + attr(tag, "content-desc"),
+                            rid: attr(tag, "resource-id"),
+                            cls: attr(tag, "class"),
+                            x1: nums[0], y1: nums[1], x2: nums[2], y2: nums[3],
+                            checked: attr(tag, "checked") == "true",
+                            clickable: attr(tag, "clickable") == "true"))
+    }
+    let keys = ["USB网络共享", "USB 共享网络", "USB共享网络", "USB 网络共享", "USB tethering"]
+    guard let row = nodes.first(where: { n in keys.contains(where: { n.text.contains($0) }) }) else { return nil }
+    // 同一行、文字右侧的开关（HyperOS 每行有「整行 Switch + 右侧 checkbox」两个节点，取最右的）
+    let cands = nodes.filter {
+        ($0.cls.contains("Switch") || $0.rid.contains("switch") || $0.rid.contains("checkbox"))
+            && abs($0.cy - row.cy) < 90 && $0.x1 > row.x1
+    }
+    if let sw = cands.max(by: { $0.x1 < $1.x1 }) {
+        // 整行包裹时点右端开关区，窄开关就点正中
+        let x = (sw.x2 - sw.x1) > 500 ? sw.x2 - 120 : (sw.x1 + sw.x2) / 2
+        return (CGPoint(x: x, y: sw.cy), sw.checked)
+    }
+    // 退回：整行可点击时点行右侧
+    return (CGPoint(x: row.x2 - 110, y: row.cy), row.checked)
+}
+
+/// 通过 UI 自动化打开「个人热点 → USB 共享网络」开关（要求手机已解锁且亮屏）
+func setTetheringByUI(_ adb: String, _ serial: String) -> (Bool, String) {
+    if !phoneAwake(adb, serial) {
+        _ = sh("\(adb) -s \(serial) shell input keyevent KEYCODE_WAKEUP 2>&1")
+        usleep(800_000)
+    }
+    if phoneLocked(adb, serial) {
+        return (false, "手机当前已锁屏（或有密码锁），无法自动点系统开关。\n请解锁手机并保持亮屏，然后点「重试」。")
+    }
+    _ = sh("\(adb) -s \(serial) shell am start -a android.settings.TETHER_SETTINGS 2>&1")
+    usleep(1_800_000)
+    for i in 0..<4 {
+        let xml = adbDumpUI(adb, serial)
+        if let (pt, checked) = findTetherSwitch(xml) {
+            if checked {
+                let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
+                if f.contains("rndis") { return (true, f) }
+            }
+            _ = sh("\(adb) -s \(serial) shell input tap \(Int(pt.x)) \(Int(pt.y)) 2>&1")
+            usleep(1_500_000)
+            let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
+            if f.contains("rndis") {
+                _ = sh("\(adb) -s \(serial) shell input keyevent KEYCODE_BACK 2>&1")
+                _ = sh("\(adb) -s \(serial) shell input keyevent KEYCODE_BACK 2>&1")
+                return (true, f)
+            }
+        }
+        if i < 3 { _ = sh("\(adb) -s \(serial) shell input swipe 618 1900 618 1100 300 2>&1"); usleep(800_000) }
+    }
+    return (false, "没能在「个人热点」页面自动点到「USB 共享网络」开关。\n页面已帮你打开，请手动点一下开关，或在手机上确认后点「重试」。")
+}
+
+/// 打开 USB 共享：先试 svc，再退回 UI 自动化
 func setTethering(_ serial: String) -> (Bool, String) {
     guard let adb = adbPath() else { return (false, "未找到 adb（请安装 android platform-tools）") }
-    let out = sh("\(adb) -s \(serial) shell svc usb setFunctions rndis,adb 2>&1")
-    let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
-    return (f.contains("rndis"), out.isEmpty ? f : out)
+    if setTetheringBySvc(adb, serial) { return (true, "svc") }
+    let (ok, msg) = setTetheringByUI(adb, serial)
+    return (ok, ok ? "ui" : msg)
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -224,6 +329,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastPromptAt = Date.distantPast
     var prompting = false
     var lastPhoneSig = ""
+    var phoneSigCount = 0
     var showTraffic: Bool {
         if d.object(forKey: "showTraffic") == nil { return true }
         return d.bool(forKey: "showTraffic")
@@ -327,7 +433,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let sig = "\(phone.serial)|\(phone.funcs)"
                 if sig != self.lastPhoneSig {
                     self.lastPhoneSig = sig
+                    self.phoneSigCount = 1
                     self.logPhone("serial=\(phone.serial.isEmpty ? "-" : phone.serial) funcs=\(phone.funcs.isEmpty ? "-" : phone.funcs) autoPrompt=\(self.autoPromptEnabled)")
+                } else {
+                    self.phoneSigCount += 1
                 }
                 self.render()
                 self.maybePromptTethering(previousSerial: prevSerial)
@@ -516,7 +625,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 手机刚插上（或共享被系统关掉）且当前未开共享 → 弹窗询问
     func maybePromptTethering(previousSerial: String) {
         guard autoPromptEnabled, !phoneSerial.isEmpty else { return }
-        guard !phoneFuncs.isEmpty, !phoneFuncs.contains("rndis") else { return }
+        // 共享关闭时 svc 输出为空串，这里不能用 isEmpty 当“没读到”的信号
+        guard !phoneFuncs.contains("rndis") else { return }
+        guard phoneSigCount >= 2 else { return }   // 连续两次采样一致才动作，避免 adb 抖动误弹
         guard declinedSerial != phoneSerial else { return }
         guard !prompting, Date().timeIntervalSince(lastPromptAt) > 20 else { return }
         prompting = true
@@ -528,7 +639,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "检测到手机已通过 USB 连接"
-        a.informativeText = "是否开启「USB 共享网络」，让 Mac 用手机流量上网？\n\n确认后执行：adb shell svc usb setFunctions rndis,adb\n只改 USB 功能，不动 Wi-Fi 与局域网分流。点「不用了」本次插入不再询问。"
+        a.informativeText = "是否开启「USB 共享网络」，让 Mac 用手机流量上网？\n\n先尝试 adb 直接设置；若不生效会唤醒手机并自动点「个人热点 → USB 共享网络」开关。手机锁屏时需要先解锁才能点。\n只改 USB 网络共享，不动 Wi-Fi 与局域网分流。点「不用了」本次插入不再询问。"
         a.addButton(withTitle: "开启")
         a.addButton(withTitle: "不用了")
         let resp = a.runModal()
@@ -549,14 +660,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let (ok, msg) = setTethering(serial)
             DispatchQueue.main.async {
                 self.lastPromptAt = Date()
-                if !ok {
+                self.logPhone("enableTethering serial=\(serial) ok=\(ok) msg=\(msg.replacingOccurrences(of: "\n", with: " "))")
+                if ok {
+                    // 共享开了就顺手把公网出口切到手机，省一次手动点
+                    if self.currentMode() != "usb" { self.switchTo("usb") }
+                } else {
                     let e = NSAlert()
                     e.messageText = "开启 USB 共享失败"
                     e.informativeText = msg.isEmpty
                         ? "adb 无输出。请确认手机已授权这台电脑的 USB 调试（手机弹窗点「允许」）。"
                         : msg
-                    e.addButton(withTitle: "好")
-                    e.runModal()
+                    let retryable = msg.contains("锁屏") || msg.contains("没能在")
+                    if retryable {
+                        e.addButton(withTitle: "重试")
+                        e.addButton(withTitle: "好")
+                        if e.runModal() == .alertFirstButtonReturn {
+                            self.applyTethering()
+                            return
+                        }
+                    } else {
+                        e.addButton(withTitle: "好")
+                        e.runModal()
+                    }
                 }
                 self.scheduleRefresh()
             }
