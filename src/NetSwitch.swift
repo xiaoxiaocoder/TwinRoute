@@ -74,6 +74,15 @@ func fmtBytes(_ b: UInt64) -> String {
     return String(format: "%.2f GB", mb / 1024.0)
 }
 
+func fmtShort(_ b: UInt64) -> String {
+    if b < 1024 { return "\(b)B" }
+    let kb = Double(b) / 1024.0
+    if kb < 1000 { return String(format: "%.0fK", kb) }
+    let mb = kb / 1024.0
+    if mb < 1000 { return String(format: "%.1fM", mb) }
+    return String(format: "%.1fG", mb / 1024.0)
+}
+
 func todayKey() -> String {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd"
@@ -215,6 +224,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastPromptAt = Date.distantPast
     var prompting = false
     var lastPhoneSig = ""
+    var showTraffic: Bool {
+        if d.object(forKey: "showTraffic") == nil { return true }
+        return d.bool(forKey: "showTraffic")
+    }
 
     let d = UserDefaults.standard
 
@@ -332,9 +345,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var title: String
         if hasIcon {
             if switching { title = "…" }
-            else if onTether { title = fmtBytes(sessionIn + sessionOut) }
-            else if onWifi { title = "Wi-Fi" }
-            else { title = "离线" }
+            else if onTether { title = showTraffic ? " " + fmtShort(sessionIn + sessionOut) : "" }
+            else if onWifi { title = showTraffic ? "WiFi" : "" }
+            else { title = showTraffic ? "离线" : "" }
         } else {
             if switching { title = "⏳" }
             else if onTether { title = "📱 " + fmtBytes(sessionIn + sessionOut) }
@@ -428,6 +441,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clean.target = self
         menu.addItem(clean)
 
+        let traffic = NSMenuItem(title: "菜单栏显示流量数字", action: #selector(toggleTraffic), keyEquivalent: "")
+        traffic.target = self
+        traffic.state = showTraffic ? .on : .off
+        menu.addItem(traffic)
+
         let auto = NSMenuItem(title: "插入手机时提示开启 USB 共享", action: #selector(toggleAutoPrompt), keyEquivalent: "")
         auto.target = self
         auto.state = autoPromptEnabled ? .on : .off
@@ -483,6 +501,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             FileManager.default.createFile(atPath: path, contents: Data(line.utf8), attributes: nil)
         }
+    }
+
+    @objc func toggleTraffic() {
+        d.set(!showTraffic, forKey: "showTraffic")
+        render()
     }
 
     @objc func toggleAutoPrompt() {

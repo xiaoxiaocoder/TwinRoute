@@ -34,7 +34,7 @@ TwinRoute 的做法：
 
 ## 安装
 
-> 懒得编译？到 [Releases](https://github.com/xiaoxiaocoder/TwinRoute/releases) 下载 `TwinRoute-x.y.z-macos.zip`（通用二进制，Intel / Apple Silicon 都能跑），解压后把「手机网络.app」拖进「应用程序」。仍然需要完成下面第 1、2 步的驱动与守护服务安装。
+> 懒得编译？到 [Releases](https://github.com/xiaoxiaocoder/TwinRoute/releases) 下载 `TwinRoute-x.y.z-macos.zip`（通用二进制，Intel / Apple Silicon 都能跑），解压后把「TwinRoute.app」拖进「应用程序」。仍然需要完成下面第 1、2 步的驱动与守护服务安装。
 
 ### 1. 安装 muta（用户态 RNDIS 驱动）
 
@@ -65,7 +65,7 @@ sudo ./scripts/install.sh
 ### 3. 编译安装菜单栏 App
 
 ```bash
-./build.sh          # 编译到 ~/Applications/手机网络.app，并注册登录自启
+./build.sh          # 编译到 ~/Applications/TwinRoute.app，并注册登录自启
 ```
 
 ## 用法
@@ -80,6 +80,7 @@ sudo ./scripts/install.sh
 | **清理久未连接的 Wi‑Fi…** | 手动触发：选年限（1/2/3/5 年）→ 扫描系统网络档案 → 确认后批量删除这些 Wi‑Fi 偏好记录 |
 | 开启手机 USB 共享网络 | 仅当手机已插上、共享未开启时出现，点一下等价于执行 `adb shell svc usb setFunctions rndis,adb` |
 | 插入手机时提示开启 USB 共享 | 开关。关闭后插上手机不再弹窗，只显示状态 |
+| 菜单栏显示流量数字 | 开关。关掉后菜单栏只剩图标（更窄，配合 Hidden Bar 之类工具时有用） |
 | 打开分流日志 / muta 日志 | `/var/log/net-split.log`、`/var/log/muta.log` |
 
 ### 关于「插上手机自动询问开启共享」

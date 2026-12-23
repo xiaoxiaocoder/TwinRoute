@@ -5,8 +5,8 @@
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/src"
-APP="$HOME/Applications/手机网络.app"
-LA="$HOME/Library/LaunchAgents/com.local.netswitch.plist"
+APP="$HOME/Applications/TwinRoute.app"
+LA="$HOME/Library/LaunchAgents/com.twinroute.app.plist"
 
 # 1) 菜单栏图标：源码生成（避免仓库里塞二进制）
 if [ ! -f "$SRC/MenuBarIcon.png" ] || [ ! -f "$SRC/MenuBarIcon@2x.png" ]; then
@@ -29,7 +29,7 @@ if [ ! -f "$SRC/AppIcon.icns" ] && [ -f "$SRC/AppIcon_1024.png" ]; then
 fi
 
 if [ "$1" = "--no-install" ]; then
-  APP="$ROOT/build/手机网络.app"
+  APP="$ROOT/build/TwinRoute.app"
 fi
 
 rm -rf "$APP"
@@ -53,7 +53,7 @@ for arch in x86_64 arm64; do
 done
 [ -z "$slices" ] && { echo "编译失败：没有任何架构编译成功"; exit 1; }
 lipo -create $slices -output "$APP/Contents/MacOS/NetSwitch"
-codesign --force --sign - --identifier com.local.netswitch "$APP"
+codesign --force --sign - --identifier com.twinroute.app "$APP"
 echo "built: $APP"
 
 [ "$1" = "--no-install" ] && exit 0
@@ -64,7 +64,7 @@ cat > "$LA" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.local.netswitch</string>
+  <key>Label</key><string>com.twinroute.app</string>
   <key>ProgramArguments</key>
   <array><string>$APP/Contents/MacOS/NetSwitch</string></array>
   <key>RunAtLoad</key><true/>
@@ -73,6 +73,12 @@ cat > "$LA" <<PLIST
 </plist>
 PLIST
 
+# 迁移：清掉改名前的旧 App 与旧 LaunchAgent（com.local.netswitch / 手机网络.app）
 launchctl bootout "gui/$(id -u)/com.local.netswitch" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/com.local.netswitch.plist"
+pkill -f "手机网络.app/Contents/MacOS/NetSwitch" 2>/dev/null || true
+rm -rf "$HOME/Applications/手机网络.app"
+
+launchctl bootout "gui/$(id -u)/com.twinroute.app" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$LA"
 echo "installed & launched: $APP"
