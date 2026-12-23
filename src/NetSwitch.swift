@@ -155,6 +155,44 @@ func removePreferred(_ ssid: String) -> (Bool, String) {
     return (ok, out)
 }
 
+// MARK: - 手机 USB 共享（RNDIS）自动开启
+
+func adbPath() -> String? {
+    let cands = [
+        "/Users/zhaoyan/workspace/env/android-sdk/platform-tools/adb",
+        "/usr/local/bin/adb",
+        "/opt/homebrew/bin/adb"
+    ]
+    for c in cands where FileManager.default.isExecutableFile(atPath: c) { return c }
+    let w = sh("command -v adb 2>/dev/null")
+    return w.isEmpty ? nil : w
+}
+
+/// 返回 (序列号, 当前 USB 功能串)；未连接时序列号为空
+func readPhoneUSB() -> (serial: String, funcs: String) {
+    guard let adb = adbPath() else { return ("", "") }
+    var serial = ""
+    for line in sh("\(adb) devices 2>/dev/null").split(separator: "\n") {
+        let parts = line.split(separator: "\t")
+        guard parts.count >= 2 else { continue }
+        if parts[1].trimmingCharacters(in: .whitespaces) == "device" {
+            serial = String(parts[0])
+            break
+        }
+    }
+    if serial.isEmpty { return ("", "") }
+    let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
+    return (serial, f)
+}
+
+/// 打开 USB 共享（保留 adb，避免之后无法再控制手机）
+func setTethering(_ serial: String) -> (Bool, String) {
+    guard let adb = adbPath() else { return (false, "未找到 adb（请安装 android platform-tools）") }
+    let out = sh("\(adb) -s \(serial) shell svc usb setFunctions rndis,adb 2>&1")
+    let f = sh("\(adb) -s \(serial) shell svc usb getFunctions 2>&1").lowercased()
+    return (f.contains("rndis"), out.isEmpty ? f : out)
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
@@ -171,6 +209,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var sessionOut: UInt64 = 0
     var todayIn: UInt64 = 0
     var todayOut: UInt64 = 0
+    var phoneSerial = ""
+    var phoneFuncs = ""
+    var declinedSerial = ""
+    var lastPromptAt = Date.distantPast
+    var prompting = false
+    var lastPhoneSig = ""
 
     let d = UserDefaults.standard
 
@@ -225,6 +269,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let known = preferredSSIDs()
             let mode = self.currentMode()
             let list = readSSIDList()
+            let phone = readPhoneUSB()
 
             let day = todayKey()
             if self.d.string(forKey: "day") != day {
@@ -262,7 +307,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.sessionOut = m.outBytes
                 self.todayIn = tIn
                 self.todayOut = tOut
+                let prevSerial = self.phoneSerial
+                self.phoneSerial = phone.serial
+                self.phoneFuncs = phone.funcs
+                if phone.serial.isEmpty { self.declinedSerial = "" }
+                let sig = "\(phone.serial)|\(phone.funcs)"
+                if sig != self.lastPhoneSig {
+                    self.lastPhoneSig = sig
+                    self.logPhone("serial=\(phone.serial.isEmpty ? "-" : phone.serial) funcs=\(phone.funcs.isEmpty ? "-" : phone.funcs) autoPrompt=\(self.autoPromptEnabled)")
+                }
                 self.render()
+                self.maybePromptTethering(previousSerial: prevSerial)
             }
         }
     }
@@ -300,12 +355,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if switching { info("切换中…（约 3~6 秒）") }
-        if onTether { info("当前出口：手机 USB · \(muta.address)") }
-        else if onWifi { info("当前出口：Wi-Fi · \(wifiIP)") }
-        else { info("当前出口：无") }
-        info("手机：\(muta.state == "connected" ? "已连接 · \(muta.address)" : "未连接")")
+        info("当前出口：" + (onTether ? "手机 USB · \(muta.address)" : (onWifi ? "Wi-Fi · \(wifiIP)" : "无")))
+        let tetherOn = phoneFuncs.contains("rndis")
+        if phoneSerial.isEmpty {
+            info("手机：未连接")
+        } else {
+            var line = "手机：已连接 · USB 共享" + (tetherOn ? "已开" : "未开")
+            if muta.state == "connected" { line += " · \(muta.address)" }
+            info(line)
+        }
         info("Wi-Fi：\(ssid.isEmpty ? "未连接" : "\(ssid) · \(wifiIP)")")
         menu.addItem(.separator())
+
+        if !phoneSerial.isEmpty && !tetherOn {
+            let on = NSMenuItem(title: "开启手机 USB 共享网络", action: #selector(enableTetherNow), keyEquivalent: "")
+            on.target = self
+            menu.addItem(on)
+            menu.addItem(.separator())
+        }
 
         let usbItem = NSMenuItem(title: "公网走手机 USB", action: #selector(useTether), keyEquivalent: "")
         usbItem.target = self
@@ -361,6 +428,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clean.target = self
         menu.addItem(clean)
 
+        let auto = NSMenuItem(title: "插入手机时提示开启 USB 共享", action: #selector(toggleAutoPrompt), keyEquivalent: "")
+        auto.target = self
+        auto.state = autoPromptEnabled ? .on : .off
+        menu.addItem(auto)
+
         menu.addItem(.separator())
         let log1 = NSMenuItem(title: "打开分流日志", action: #selector(openSplitLog), keyEquivalent: "")
         log1.target = self
@@ -391,6 +463,82 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func useTether() { switchTo("usb") }
     @objc func useWiFi() { switchTo("wifi") }
+
+    // MARK: - 手机 USB 共享的自动提示
+
+    var autoPromptEnabled: Bool {
+        if d.object(forKey: "autoPromptUSB") == nil { return true }
+        return d.bool(forKey: "autoPromptUSB")
+    }
+
+    func logPhone(_ text: String) {
+        let path = NSString(string: "~/Library/Logs/TwinRoute.log").expandingTildeInPath
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let line = "\(f.string(from: Date())) \(text)\n"
+        if let h = FileHandle(forWritingAtPath: path) {
+            h.seekToEndOfFile()
+            h.write(Data(line.utf8))
+            h.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: path, contents: Data(line.utf8), attributes: nil)
+        }
+    }
+
+    @objc func toggleAutoPrompt() {
+        d.set(!autoPromptEnabled, forKey: "autoPromptUSB")
+        render()
+    }
+
+    /// 手机刚插上（或共享被系统关掉）且当前未开共享 → 弹窗询问
+    func maybePromptTethering(previousSerial: String) {
+        guard autoPromptEnabled, !phoneSerial.isEmpty else { return }
+        guard !phoneFuncs.isEmpty, !phoneFuncs.contains("rndis") else { return }
+        guard declinedSerial != phoneSerial else { return }
+        guard !prompting, Date().timeIntervalSince(lastPromptAt) > 20 else { return }
+        prompting = true
+        lastPromptAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.askEnableTethering() }
+    }
+
+    func askEnableTethering() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "检测到手机已通过 USB 连接"
+        a.informativeText = "是否开启「USB 共享网络」，让 Mac 用手机流量上网？\n\n确认后执行：adb shell svc usb setFunctions rndis,adb\n只改 USB 功能，不动 Wi-Fi 与局域网分流。点「不用了」本次插入不再询问。"
+        a.addButton(withTitle: "开启")
+        a.addButton(withTitle: "不用了")
+        let resp = a.runModal()
+        prompting = false
+        if resp == .alertFirstButtonReturn {
+            applyTethering()
+        } else {
+            declinedSerial = phoneSerial
+        }
+    }
+
+    @objc func enableTetherNow() { applyTethering() }
+
+    func applyTethering() {
+        let serial = phoneSerial
+        guard !serial.isEmpty else { return }
+        DispatchQueue.global().async {
+            let (ok, msg) = setTethering(serial)
+            DispatchQueue.main.async {
+                self.lastPromptAt = Date()
+                if !ok {
+                    let e = NSAlert()
+                    e.messageText = "开启 USB 共享失败"
+                    e.informativeText = msg.isEmpty
+                        ? "adb 无输出。请确认手机已授权这台电脑的 USB 调试（手机弹窗点「允许」）。"
+                        : msg
+                    e.addButton(withTitle: "好")
+                    e.runModal()
+                }
+                self.scheduleRefresh()
+            }
+        }
+    }
 
     @objc func toggleSSID(_ sender: NSMenuItem) {
         guard let s = sender.representedObject as? String else { return }
