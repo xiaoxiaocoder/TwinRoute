@@ -1,0 +1,540 @@
+// NetSwitch — 菜单栏网络出口切换器
+// 公网：手机 USB 共享 / Wi-Fi 一键切换（由 root 服务 com.local.net-split 落实）
+// 局域网：只有「白名单里的 Wi-Fi」才把 192.168/16、172.16/12 走 Wi-Fi
+// 附加：清理久未连接的 Wi-Fi 偏好记录（手动触发）
+
+import Cocoa
+
+let MODE_FILE = "/usr/local/etc/net-split/mode"
+let SSID_FILE = "/usr/local/etc/net-split/lan_ssid"
+let MUTA_BIN = "/usr/local/libexec/muta/muta"
+let SPLIT_LOG = "/var/log/net-split.log"
+let MUTA_LOG = "/var/log/muta.log"
+let KNOWN_PLIST = "/Library/Preferences/com.apple.wifi.known-networks.plist"
+let KNOWN_TMP = "/tmp/.netswitch_known.plist"
+
+func sh(_ cmd: String) -> String {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", cmd]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return "" }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return String(data: data, encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+}
+
+func preferredSSIDs() -> [String] {
+    sh("networksetup -listpreferredwirelessnetworks en0 2>/dev/null")
+        .split(separator: "\n")
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty && !$0.hasPrefix("Preferred networks") }
+}
+
+struct MutaState {
+    var state = ""
+    var device = ""
+    var iface = ""
+    var address = ""
+    var gateway = ""
+    var inBytes: UInt64 = 0
+    var outBytes: UInt64 = 0
+}
+
+func readMuta() -> MutaState {
+    var s = MutaState()
+    for raw in sh("\(MUTA_BIN) status 2>/dev/null").split(separator: "\n") {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        guard let sp = line.firstIndex(where: { $0 == " " }) else { continue }
+        let key = String(line[line.startIndex..<sp])
+        let val = String(line[sp...]).trimmingCharacters(in: .whitespaces)
+        switch key {
+        case "state": s.state = val
+        case "device": s.device = val
+        case "interface": s.iface = val
+        case "address": s.address = val
+        case "gateway": s.gateway = val
+        case "in": s.inBytes = UInt64(val) ?? 0
+        case "out": s.outBytes = UInt64(val) ?? 0
+        default: break
+        }
+    }
+    return s
+}
+
+func fmtBytes(_ b: UInt64) -> String {
+    if b < 1024 { return "\(b) B" }
+    let kb = Double(b) / 1024.0
+    if kb < 1024 { return String(format: "%.0f KB", kb) }
+    let mb = kb / 1024.0
+    if mb < 1024 { return String(format: "%.1f MB", mb) }
+    return String(format: "%.2f GB", mb / 1024.0)
+}
+
+func todayKey() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: Date())
+}
+
+func dayString(_ d: Date?) -> String {
+    guard let d = d else { return "—" }
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: d)
+}
+
+func readSSIDList() -> [String] {
+    guard let txt = try? String(contentsOfFile: SSID_FILE, encoding: .utf8) else { return [] }
+    return txt.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+}
+
+// 系统网络档案里的一条记录
+struct KnownNet {
+    let ssid: String
+    let lastJoin: Date?
+    let added: Date?
+}
+
+// 以管理员权限把 root 只读的网络档案复制成可读副本
+func dumpKnownSnapshot() -> (Bool, String) {
+    try? FileManager.default.removeItem(atPath: KNOWN_TMP)
+    let cmd = "/bin/cp '\(KNOWN_PLIST)' '\(KNOWN_TMP)' && /bin/chmod 644 '\(KNOWN_TMP)'"
+    let script = "do shell script \"\(cmd)\" with administrator privileges"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", script]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return (false, "无法启动 osascript") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    let out = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if p.terminationStatus != 0 { return (false, out.isEmpty ? "已取消或授权失败" : out) }
+    return (FileManager.default.fileExists(atPath: KNOWN_TMP), out)
+}
+
+func parseKnownNets() -> [KnownNet] {
+    guard let data = FileManager.default.contents(atPath: KNOWN_TMP),
+          let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+          let dict = obj as? [String: Any] else { return [] }
+    var out: [KnownNet] = []
+    for (_, v) in dict {
+        guard let d = v as? [String: Any] else { continue }
+        var name: String?
+        if let sd = d["SSID"] as? Data { name = String(data: sd, encoding: .utf8) }
+        if name == nil, let sd = d["SSID"] as? String { name = sd }
+        guard let nm = name, !nm.isEmpty else { continue }
+        let ju = d["JoinedByUserAt"] as? Date
+        let js = d["JoinedBySystemAt"] as? Date
+        let add = d["AddedAt"] as? Date
+        var last: Date?
+        for x in [ju, js] { if let x = x { last = max(last ?? x, x) } }
+        out.append(KnownNet(ssid: nm, lastJoin: last, added: add))
+    }
+    return out
+}
+
+func removePreferred(_ ssid: String) -> (Bool, String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+    p.arguments = ["-removepreferredwirelessnetwork", "en0", ssid]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return (false, "无法执行 networksetup") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    let out = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let ok = p.terminationStatus == 0 && !out.lowercased().contains("not found")
+    return (ok, out)
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var statusItem: NSStatusItem!
+    var timer: Timer?
+    var pendingUntil = Date.distantPast
+    var menuOpen = false
+    var muta = MutaState()
+    var pubIf = ""
+    var wifiIP = ""
+    var ssid = ""
+    var mode = "usb"
+    var lanSSIDs: [String] = []
+    var knownSSIDs: [String] = []
+    var sessionIn: UInt64 = 0
+    var sessionOut: UInt64 = 0
+    var todayIn: UInt64 = 0
+    var todayOut: UInt64 = 0
+
+    let d = UserDefaults.standard
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "…"
+        // 菜单栏图标：与 App 同款的蓝紫渐变图标（非模板，保留颜色）
+        if let img = Bundle.main.image(forResource: "MenuBarIcon") {
+            img.isTemplate = false
+            img.size = NSSize(width: 18, height: 18)
+            statusItem.button?.image = img
+            statusItem.button?.imagePosition = .imageLeading
+            statusItem.button?.imageHugsTitle = true
+        }
+        let m = NSMenu()
+        m.delegate = self
+        statusItem.menu = m
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in self.refresh() }
+        RunLoop.main.add(timer!, forMode: .common)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false; refresh() }
+
+    func currentMode() -> String {
+        let m = (try? String(contentsOfFile: MODE_FILE, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "usb"
+        return m.isEmpty ? "usb" : m
+    }
+
+    func writeMode(_ m: String) {
+        let url = URL(fileURLWithPath: MODE_FILE)
+        do { try "\(m)\n".write(to: url, atomically: true, encoding: .utf8) }
+        catch { try? "\(m)\n".data(using: .utf8)?.write(to: url) }
+    }
+
+    func writeSSIDList(_ list: [String]) {
+        let body = list.map { "\($0)\n" }.joined()
+        let url = URL(fileURLWithPath: SSID_FILE)
+        do { try body.write(to: url, atomically: true, encoding: .utf8) }
+        catch { try? body.data(using: .utf8)?.write(to: url) }
+        lanSSIDs = list
+    }
+
+    func refresh() {
+        DispatchQueue.global().async {
+            let m = readMuta()
+            let pubIf = sh("route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2; exit}'")
+            let ip = sh("ipconfig getifaddr en0 2>/dev/null")
+            let ssid = sh("networksetup -getairportnetwork en0 2>/dev/null | sed -n 's/^Current Wi-Fi Network: //p'")
+            let known = preferredSSIDs()
+            let mode = self.currentMode()
+            let list = readSSIDList()
+
+            let day = todayKey()
+            if self.d.string(forKey: "day") != day {
+                self.d.set(day, forKey: "day")
+                self.d.set(0, forKey: "todayIn")
+                self.d.set(0, forKey: "todayOut")
+                self.d.set(0, forKey: "lastIn")
+                self.d.set(0, forKey: "lastOut")
+            }
+            var tIn = UInt64(max(0, self.d.integer(forKey: "todayIn")))
+            var tOut = UInt64(max(0, self.d.integer(forKey: "todayOut")))
+            if m.state == "connected" {
+                let lastIn = UInt64(max(0, self.d.integer(forKey: "lastIn")))
+                let lastOut = UInt64(max(0, self.d.integer(forKey: "lastOut")))
+                tIn &+= (m.inBytes >= lastIn ? m.inBytes - lastIn : m.inBytes)
+                tOut &+= (m.outBytes >= lastOut ? m.outBytes - lastOut : m.outBytes)
+                self.d.set(Int(clamping: m.inBytes), forKey: "lastIn")
+                self.d.set(Int(clamping: m.outBytes), forKey: "lastOut")
+            } else {
+                self.d.set(0, forKey: "lastIn")
+                self.d.set(0, forKey: "lastOut")
+            }
+            self.d.set(Int(clamping: tIn), forKey: "todayIn")
+            self.d.set(Int(clamping: tOut), forKey: "todayOut")
+
+            DispatchQueue.main.async {
+                self.muta = m
+                self.pubIf = pubIf
+                self.wifiIP = ip
+                self.ssid = ssid
+                self.mode = mode
+                self.lanSSIDs = list
+                self.knownSSIDs = known
+                self.sessionIn = m.inBytes
+                self.sessionOut = m.outBytes
+                self.todayIn = tIn
+                self.todayOut = tOut
+                self.render()
+            }
+        }
+    }
+
+    func render() {
+        let switching = Date() < pendingUntil
+        let onTether = (muta.state == "connected" && !muta.iface.isEmpty && pubIf == muta.iface)
+        let onWifi = (pubIf == "en0" && !wifiIP.isEmpty)
+        let lanActive = !ssid.isEmpty && lanSSIDs.contains(ssid)
+        let hasIcon = (statusItem.button?.image != nil)
+
+        var title: String
+        if hasIcon {
+            if switching { title = "…" }
+            else if onTether { title = fmtBytes(sessionIn + sessionOut) }
+            else if onWifi { title = "Wi-Fi" }
+            else { title = "离线" }
+        } else {
+            if switching { title = "⏳" }
+            else if onTether { title = "📱 " + fmtBytes(sessionIn + sessionOut) }
+            else if onWifi { title = "🏠" }
+            else { title = "⚠️" }
+        }
+        statusItem.button?.title = title
+        statusItem.button?.toolTip = onTether
+            ? "公网：手机 USB（\(muta.address)）"
+            : (onWifi ? "公网：Wi-Fi（\(wifiIP)）" : "公网：未连接")
+
+        guard !menuOpen, let menu = statusItem.menu else { return }
+        menu.removeAllItems()
+        func info(_ text: String) {
+            let it = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+            it.isEnabled = false
+            menu.addItem(it)
+        }
+
+        if switching { info("切换中…（约 3~6 秒）") }
+        if onTether { info("当前出口：手机 USB · \(muta.address)") }
+        else if onWifi { info("当前出口：Wi-Fi · \(wifiIP)") }
+        else { info("当前出口：无") }
+        info("手机：\(muta.state == "connected" ? "已连接 · \(muta.address)" : "未连接")")
+        info("Wi-Fi：\(ssid.isEmpty ? "未连接" : "\(ssid) · \(wifiIP)")")
+        menu.addItem(.separator())
+
+        let usbItem = NSMenuItem(title: "公网走手机 USB", action: #selector(useTether), keyEquivalent: "")
+        usbItem.target = self
+        usbItem.state = (mode == "usb") ? .on : .off
+        menu.addItem(usbItem)
+
+        let wifiItem = NSMenuItem(title: "公网走 Wi-Fi", action: #selector(useWiFi), keyEquivalent: "")
+        wifiItem.target = self
+        wifiItem.state = (mode == "wifi") ? .on : .off
+        menu.addItem(wifiItem)
+
+        menu.addItem(.separator())
+        info(muta.state == "connected"
+             ? "本次连接  ↓ \(fmtBytes(sessionIn))   ↑ \(fmtBytes(sessionOut))"
+             : "本次连接  —")
+        info("今日累计  ↓ \(fmtBytes(todayIn))   ↑ \(fmtBytes(todayOut))")
+        menu.addItem(.separator())
+
+        // 局域网 Wi-Fi 选择（多选子菜单）
+        let lanParent = NSMenuItem(title: "局域网 Wi-Fi（已勾选 \(lanSSIDs.count) 个）", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        var candidates = knownSSIDs
+        if !ssid.isEmpty && !candidates.contains(ssid) { candidates.insert(ssid, at: 0) }
+        if candidates.isEmpty {
+            let none = NSMenuItem(title: "（未找到已知 Wi-Fi）", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sub.addItem(none)
+        }
+        for s in candidates {
+            let it = NSMenuItem(title: s, action: #selector(toggleSSID(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = s
+            it.state = lanSSIDs.contains(s) ? .on : .off
+            sub.addItem(it)
+        }
+        if !lanActive && !ssid.isEmpty {
+            sub.addItem(.separator())
+            let cur = NSMenuItem(title: "改用「\(ssid)」连局域网", action: #selector(toggleCurrent), keyEquivalent: "")
+            cur.target = self
+            sub.addItem(cur)
+        }
+        sub.addItem(.separator())
+        let manual = NSMenuItem(title: "手动添加 SSID…", action: #selector(addManualSSID), keyEquivalent: "")
+        manual.target = self
+        sub.addItem(manual)
+        let openCfg = NSMenuItem(title: "打开白名单文件", action: #selector(openSSIDFile), keyEquivalent: "")
+        openCfg.target = self
+        sub.addItem(openCfg)
+        lanParent.submenu = sub
+        menu.addItem(lanParent)
+
+        let clean = NSMenuItem(title: "清理久未连接的 Wi-Fi…", action: #selector(cleanupOldWiFi), keyEquivalent: "")
+        clean.target = self
+        menu.addItem(clean)
+
+        menu.addItem(.separator())
+        let log1 = NSMenuItem(title: "打开分流日志", action: #selector(openSplitLog), keyEquivalent: "")
+        log1.target = self
+        menu.addItem(log1)
+        let log2 = NSMenuItem(title: "打开 muta 日志", action: #selector(openMutaLog), keyEquivalent: "")
+        log2.target = self
+        menu.addItem(log2)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    func scheduleRefresh() {
+        for delay in [0.8, 2.5, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refresh() }
+        }
+    }
+
+    func switchTo(_ m: String) {
+        writeMode(m)
+        pendingUntil = Date().addingTimeInterval(6)
+        render()
+        for delay in [1.0, 2.5, 4.5, 6.5, 9.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refresh() }
+        }
+    }
+
+    @objc func useTether() { switchTo("usb") }
+    @objc func useWiFi() { switchTo("wifi") }
+
+    @objc func toggleSSID(_ sender: NSMenuItem) {
+        guard let s = sender.representedObject as? String else { return }
+        var list = readSSIDList()
+        if let i = list.firstIndex(of: s) { list.remove(at: i) } else { list.append(s) }
+        writeSSIDList(list)
+        scheduleRefresh()
+    }
+
+    @objc func toggleCurrent() {
+        guard !ssid.isEmpty else { return }
+        var list = readSSIDList()
+        if let i = list.firstIndex(of: ssid) { list.remove(at: i) } else { list.append(ssid) }
+        writeSSIDList(list)
+        scheduleRefresh()
+    }
+
+    @objc func addManualSSID() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "添加局域网 Wi-Fi"
+        alert.informativeText = "输入 SSID（区分大小写），添加后连上这个 Wi-Fi 时局域网才走 Wi-Fi。"
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        tf.placeholderString = "例如 YDBG_5G"
+        alert.accessoryView = tf
+        alert.addButton(withTitle: "添加")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let s = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty {
+                var list = readSSIDList()
+                if !list.contains(s) { list.append(s); writeSSIDList(list) }
+            }
+        }
+        scheduleRefresh()
+    }
+
+    // MARK: - 清理久未连接的 Wi-Fi
+
+    @objc func cleanupOldWiFi() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "清理久未连接的 Wi-Fi"
+        alert.informativeText = "先扫描系统网络档案（会请求一次管理员密码），列出最后连接时间早于设定年限的网络，确认后再批量从「偏好网络」里删除。"
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 36, width: 270, height: 25), pullsDown: false)
+        popup.addItems(withTitles: ["超过 1 年未连接", "超过 2 年未连接", "超过 3 年未连接", "超过 5 年未连接"])
+        popup.selectItem(at: 2)
+        let chk = NSButton(checkboxWithTitle: "同时包含从无连接记录的网络", target: nil, action: nil)
+        chk.state = .on
+        chk.frame = NSRect(x: 0, y: 8, width: 270, height: 20)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 270, height: 66))
+        box.addSubview(popup)
+        box.addSubview(chk)
+        alert.accessoryView = box
+        alert.addButton(withTitle: "扫描")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let years = [1, 2, 3, 5][max(0, popup.indexOfSelectedItem)]
+        scanOldWiFi(years: years, includeNever: chk.state == .on)
+    }
+
+    func scanOldWiFi(years: Int, includeNever: Bool) {
+        let (ok, err) = dumpKnownSnapshot()
+        guard ok else {
+            let a = NSAlert()
+            a.messageText = "读取网络档案失败"
+            a.informativeText = err.isEmpty ? "未能取得系统网络档案。" : err
+            a.addButton(withTitle: "好")
+            a.runModal()
+            return
+        }
+        let all = parseKnownNets()
+        let pref = preferredSSIDs()
+        let cut = Calendar.current.date(byAdding: .year, value: -years, to: Date()) ?? Date()
+        var picked: [(ssid: String, note: String, date: Date)] = []
+        for k in all {
+            guard pref.contains(k.ssid) else { continue }
+            if !ssid.isEmpty && k.ssid == ssid { continue }   // 当前连着的网不删
+            if let last = k.lastJoin {
+                if last < cut { picked.append((k.ssid, "最后连接 \(dayString(last))", last)) }
+            } else if includeNever {
+                picked.append((k.ssid, "无连接记录（添加于 \(dayString(k.added))）", k.added ?? Date.distantPast))
+            }
+        }
+        picked.sort { $0.date > $1.date }
+
+        guard !picked.isEmpty else {
+            let a = NSAlert()
+            a.messageText = "没有符合条件的网络"
+            a.informativeText = "在偏好网络的 \(all.count) 条记录里，没有「超过 \(years) 年未连接」\(includeNever ? "" : "且不是无记录") 的网络。"
+            a.addButton(withTitle: "好")
+            a.runModal()
+            return
+        }
+
+        let lanHit = picked.map { $0.ssid }.filter { lanSSIDs.contains($0) }
+        var lines = picked.prefix(25).map { "· \($0.ssid)  —  \($0.note)" }.joined(separator: "\n")
+        if picked.count > 25 { lines += "\n… 其余 \(picked.count - 25) 个" }
+        var note = "共 \(picked.count) 个，从「偏好网络」删除（不影响当前连接）。"
+        if !lanHit.isEmpty {
+            note += "\n其中 \(lanHit.count) 个在局域网红名单里（\(lanHit.joined(separator: "、"))），删除后会一并从白名单移除。"
+        }
+        let confirm = NSAlert()
+        confirm.messageText = "确认删除这 \(picked.count) 个 Wi-Fi 记录？"
+        confirm.informativeText = note + "\n\n" + lines
+        confirm.addButton(withTitle: "删除")
+        confirm.addButton(withTitle: "取消")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        let toDelete = picked.map { $0.ssid }
+        DispatchQueue.global().async {
+            var removed: [String] = []
+            var failed: [String] = []
+            for name in toDelete {
+                let (r, _) = removePreferred(name)
+                if r { removed.append(name) } else { failed.append(name) }
+            }
+            if !removed.isEmpty {
+                var list = readSSIDList()
+                let before = list.count
+                list.removeAll { removed.contains($0) }
+                if list.count != before { self.writeSSIDList(list) }
+            }
+            DispatchQueue.main.async {
+                let a = NSAlert()
+                a.messageText = "已删除 \(removed.count) 个 Wi-Fi 记录"
+                var txt = removed.isEmpty ? "" : removed.joined(separator: "、")
+                if !failed.isEmpty { txt += "\n\n失败 \(failed.count) 个：\(failed.joined(separator: "、"))" }
+                a.informativeText = txt.isEmpty ? "未做任何改动。" : txt
+                a.addButton(withTitle: "好")
+                a.runModal()
+                self.scheduleRefresh()
+            }
+        }
+    }
+
+    @objc func openSSIDFile() { NSWorkspace.shared.open(URL(fileURLWithPath: SSID_FILE)) }
+    @objc func openSplitLog() { NSWorkspace.shared.open(URL(fileURLWithPath: SPLIT_LOG)) }
+    @objc func openMutaLog() { NSWorkspace.shared.open(URL(fileURLWithPath: MUTA_LOG)) }
+    @objc func quit() { NSApp.terminate(nil) }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
